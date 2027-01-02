@@ -45,6 +45,10 @@ There is no file header, suites nest by indentation, failures are numbered and
 pending tests carry a dash, so names come out as `API > GET /users > ...`. The
 epilogue repeats each failure's title as a numbered block, which is skipped:
 a later `✔` line means a second `mocha` run has started in the same log.
+Mocha prints each test when it ends, so what the code under test logs is mixed
+in. Unindented lines, stack frames and the fields of a printed object are left
+out: read as suites, they would put a line number or a bracket into a test's
+name. Other indented output can't be told from a suite title.
 
 Vitest (3+) is detected by its ` RUN  vX.Y.Z` / ` Test Files` markers and read
 from `--reporter=verbose`, which prints one fully qualified line per test:
@@ -130,6 +134,23 @@ _MOCHA_TEST_RE = re.compile(
     r"^(?P<indent>\s*)(?:(?P<passed>[✔✓√])|(?P<failed>\d+\))|(?P<pending>-))\s"
     r"(?P<name>\S.*?)(?:\s\(\d{1,9}\s?ms\))?$"
 )
+# A line of a logged stack trace: `    at handler (/app/src/app.js:12:5)`, but not
+# a suite titled `at 10:30:15`. The last frame of an error with extra properties,
+# such as `code`, ends in `{`.
+_MOCHA_STACK_RE = re.compile(
+    r"^\s+(?:at (?!(?:.*\s)?\d{1,9}:\d)"
+    r"(?:.*:\d{1,9}:\d{1,9}\)?|.*\((?:<anonymous>|index \d{1,9})\))(?: \{)?"
+    r"|\.{3} \d{1,9} lines matching cause stack trace \.{3})$"
+)
+
+
+def _open_suites(
+    suites: list[tuple[int, str]], titles: list[tuple[int, str]]
+) -> list[tuple[int, str]]:
+    """Open each (indent, title) in turn, closing the suites it is not nested in."""
+    for indent, title in titles:
+        suites = [*(suite for suite in suites if suite[0] < indent), (indent, title)]
+    return suites
 
 
 def _parse_mocha(log: str) -> dict[str, TestStatus]:
@@ -142,6 +163,9 @@ def _parse_mocha(log: str) -> dict[str, TestStatus]:
     in_failure_body = False
     failures_left = 0
     next_failure = 1
+    # Titles since a printed line that ends in `{` or `[`. They are the fields of a
+    # printed object if an unindented bracket closes it, and suites otherwise.
+    held: list[tuple[int, str]] | None = None
 
     for raw in log.split("\n"):
         line = raw.rstrip()
@@ -152,6 +176,7 @@ def _parse_mocha(log: str) -> dict[str, TestStatus]:
 
         if not (in_epilogue and failures_left > 0) and _MOCHA_EPILOGUE_RE.match(line):
             suites = []
+            held = None
             in_epilogue = True
             in_failure_body = False
             failures_left = 0
@@ -206,8 +231,20 @@ def _parse_mocha(log: str) -> dict[str, TestStatus]:
                         suites = []
                     continue
 
+        if indent == 0 or _MOCHA_STACK_RE.match(line):
+            # Output of the code under test: mocha indents all of its listing.
+            if indent == 0:
+                if held and stripped[0] not in "}]":
+                    suites = _open_suites(suites, held)
+                held = None
+            if stripped[-1] in "{[":
+                held = []
+            continue
+
         m = _MOCHA_TEST_RE.match(line)
         if m:
+            suites = _open_suites(suites, held or [])
+            held = None
             status: TestStatus = (
                 "PASSED" if m.group("passed") else ("FAILED" if m.group("failed") else "SKIPPED")
             )
@@ -216,9 +253,10 @@ def _parse_mocha(log: str) -> dict[str, TestStatus]:
             continue
 
         # Suite headers are the only other indented lines in the listing.
-        if indent >= 2:
-            suites = [(i, t) for i, t in suites if i < indent]
-            suites.append((indent, stripped))
+        if indent >= 2 and held is not None:
+            held.append((indent, stripped))
+        elif indent >= 2:
+            suites = _open_suites(suites, [(indent, stripped)])
 
     return out
 

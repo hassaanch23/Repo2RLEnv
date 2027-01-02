@@ -597,3 +597,119 @@ def test_second_run_nested_suite_after_epilogue_diffs(parser):
         "API > GET /items > rejects invalid": "FAILED",
         "API > GET /items > accepts valid": "PASSED",
     }
+
+
+# Real mocha 11.8.2 output, without mocha's own stack frames. The code under test
+# logs lines that look like results, an error with a cause, an error inside an
+# object, a list, frames without a file and a bracket that is never closed.
+_PROGRAM_OUTPUT = """
+
+
+  ✔ root test
+  API
+✓ Created file
+- first item
+1) first step
+    ✔ creates a file
+    GET /users
+Error: cannot read
+    at readConfig (/app/test/app.spec.js:2:48)
+    at Context.tryRead (/app/test/app.spec.js:3:31)
+    ... 8 lines matching cause stack trace ...
+    at process.processImmediate (node:internal/timers:483:21) {
+  code: 'ENOENT',
+  [cause]: Error: no such file
+      at readConfig (/app/test/app.spec.js:2:82)
+      at Context.tryRead (/app/test/app.spec.js:3:31)
+      at process.processImmediate (node:internal/timers:483:21)
+}
+      ✔ logs an error
+      ✔ comes after the error
+    objects
+{
+  level: 'error',
+  err: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  1 !== 2
+
+      at Context.<anonymous> (/app/test/app.spec.js:13:20)
+      at process.processImmediate (node:internal/timers:483:21) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: 'strictEqual'
+  }
+}
+      ✔ logs an error in an object
+[
+  { id: 1, name: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+  { id: 2, name: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }
+]
+      ✔ logs a list
+      1) fails
+    callbacks
+Error: in map
+    at /app/test/app.spec.js:20:81
+    at Array.map (<anonymous>)
+    at /app/test/app.spec.js:20:71
+    at async Promise.all (index 0)
+    at async Context.<anonymous> (/app/test/app.spec.js:20:7)
+      ✔ logs frames without a file
+server {
+      ✔ logs an unclosed bracket
+      at 10:30:15
+        ✔ keeps its suites
+
+
+  9 passing (9ms)
+  1 failing
+
+  1) API
+       objects
+         fails:
+
+      AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(false)
+
+      + expected - actual
+
+      -false
+      +true
+
+      at Context.<anonymous> (test/app.spec.js:16:30)
+      at process.processImmediate (node:internal/timers:483:21)
+"""
+
+
+def test_logged_output_does_not_change_names_or_add_results(parser):
+    assert parser(_PROGRAM_OUTPUT) == {
+        "root test": "PASSED",
+        "API > creates a file": "PASSED",
+        "API > GET /users > logs an error": "PASSED",
+        "API > GET /users > comes after the error": "PASSED",
+        "API > objects > logs an error in an object": "PASSED",
+        "API > objects > logs a list": "PASSED",
+        "API > objects > fails": "FAILED",
+        "API > callbacks > logs frames without a file": "PASSED",
+        "API > callbacks > logs an unclosed bracket": "PASSED",
+        "API > callbacks > at 10:30:15 > keeps its suites": "PASSED",
+    }
+
+
+@pytest.mark.parametrize("output", ["", "listening\n", "{\n  a: 1\n}\n"])
+def test_suite_after_an_unclosed_bracket_is_kept(parser, output):
+    # Logged by a hook, so the next line of the listing is a suite, not a test.
+    log = f"\n\n  API\nserver {{\n    GET /\n{output}      \u2714 answers\n\n\n  1 passing (3ms)\n"
+    assert parser(log) == {"API > GET / > answers": "PASSED"}
+
+
+def test_unclosed_bracket_does_not_reach_a_second_run(parser):
+    # The last hook of the first run logs `server {` and an indented line.
+    log = (
+        "\n\n  One\n    1) fails\nserver {\n  port 80\n\n\n  0 passing (3ms)\n  1 failing\n\n"
+        "  1) One\n       fails:\n     Error: no\n      at Context.<anonymous> (one.js:1:50)\n\n\n\n"
+        "\n\n  Two\n    \u2714 a\n\n\n  1 passing (2ms)\n"
+    )
+    assert parser(log) == {"One > fails": "FAILED", "Two > a": "PASSED"}

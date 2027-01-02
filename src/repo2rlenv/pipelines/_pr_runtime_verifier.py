@@ -1008,7 +1008,24 @@ _MOCHA_TEST_RE = re.compile(
     r"^(?P<indent>\s*)(?:(?P<passed>[✔✓√])|(?P<failed>\d+\))|(?P<pending>-))\s"
     r"(?P<name>\S.*?)(?:\s\(\d{1,9}\s?ms\))?$"
 )
+# A line of a logged stack trace: `    at handler (/app/src/app.js:12:5)`, but not
+# a suite titled `at 10:30:15`. The last frame of an error with extra properties,
+# such as `code`, ends in `{`.
+_MOCHA_STACK_RE = re.compile(
+    r"^\s+(?:at (?!(?:.*\s)?\d{1,9}:\d)"
+    r"(?:.*:\d{1,9}:\d{1,9}\)?|.*\((?:<anonymous>|index \d{1,9})\))(?: \{)?"
+    r"|\.{3} \d{1,9} lines matching cause stack trace \.{3})$"
+)
 _VITEST_STATUS = {"✓": PASSED, "×": FAILED, "↓": SKIPPED, "□": SKIPPED}
+
+
+def _open_suites(
+    suites: list[tuple[int, str]], titles: list[tuple[int, str]]
+) -> list[tuple[int, str]]:
+    """Open each (indent, title) in turn, closing the suites it is not nested in."""
+    for indent, title in titles:
+        suites = [*(suite for suite in suites if suite[0] < indent), (indent, title)]
+    return suites
 
 
 def _parse_mocha(log: str) -> dict[str, str]:
@@ -1019,6 +1036,9 @@ def _parse_mocha(log: str) -> dict[str, str]:
     in_failure_body = False
     failures_left = 0
     next_failure = 1
+    # Titles since a printed line that ends in `{` or `[`. They are the fields of a
+    # printed object if an unindented bracket closes it, and suites otherwise.
+    held: list[tuple[int, str]] | None = None
     for raw in log.split("\n"):
         line = raw.rstrip()
         stripped = line.lstrip()
@@ -1027,6 +1047,7 @@ def _parse_mocha(log: str) -> dict[str, str]:
         indent = len(line) - len(stripped)
         if not (in_epilogue and failures_left > 0) and _MOCHA_EPILOGUE_RE.match(line):
             suites = []
+            held = None
             in_epilogue = True
             in_failure_body = False
             failures_left = 0
@@ -1071,15 +1092,27 @@ def _parse_mocha(log: str) -> dict[str, str]:
                     else:
                         suites = []
                     continue
+        if indent == 0 or _MOCHA_STACK_RE.match(line):
+            # Output of the code under test: mocha indents all of its listing.
+            if indent == 0:
+                if held and stripped[0] not in "}]":
+                    suites = _open_suites(suites, held)
+                held = None
+            if stripped[-1] in "{[":
+                held = []
+            continue
         m = _MOCHA_TEST_RE.match(line)
         if m:
+            suites = _open_suites(suites, held or [])
+            held = None
             status = PASSED if m.group("passed") else FAILED if m.group("failed") else SKIPPED
             describes = [title for ind, title in suites if ind < indent]
             _record_worst(out, " > ".join([*describes, m.group("name")]), status)
             continue
-        if indent >= 2:
-            suites = [(i, t) for i, t in suites if i < indent]
-            suites.append((indent, stripped))
+        if indent >= 2 and held is not None:
+            held.append((indent, stripped))
+        elif indent >= 2:
+            suites = _open_suites(suites, [(indent, stripped)])
     return out
 
 
